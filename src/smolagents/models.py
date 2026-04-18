@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any
 
 from .monitoring import TokenUsage
 from .tools import Tool
+from .usage_tracker import UsageTracker
 from .utils import RateLimiter, Retrying, _is_package_available, encode_image_base64, make_image_url, parse_json_blob
 
 
@@ -494,6 +495,7 @@ class Model:
         self.tool_arguments_key = tool_arguments_key
         self.kwargs = kwargs
         self.model_id: str | None = model_id
+        self.usage_tracker: UsageTracker = UsageTracker()
 
     @property
     def supports_stop_parameter(self) -> bool:
@@ -578,7 +580,10 @@ class Model:
         raise NotImplementedError("This method must be implemented in child classes")
 
     def __call__(self, *args, **kwargs):
-        return self.generate(*args, **kwargs)
+        chat_message = self.generate(*args, **kwargs)
+        if chat_message.token_usage:
+            self.usage_tracker.record_token_usage(chat_message.token_usage, model_id=self.model_id)
+        return chat_message
 
     def parse_tool_calls(self, message: ChatMessage) -> ChatMessage:
         """Sometimes APIs do not return the tool call as a specific object, so we need to parse it."""

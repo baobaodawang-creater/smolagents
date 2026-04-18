@@ -77,6 +77,7 @@ from .monitoring import (
     Monitor,
     TokenUsage,
 )
+from .usage_tracker import UsageSummary
 from .remote_executors import BlaxelExecutor, DockerExecutor, E2BExecutor, ModalExecutor, WasmExecutor
 from .tools import BaseTool, Tool, validate_tool_arguments
 from .utils import (
@@ -202,6 +203,7 @@ class RunResult:
         steps (list[dict]): The agent's memory, as a list of steps.
         token_usage (TokenUsage | None): Count of tokens used during the run.
         timing (Timing): Timing details of the agent run: start time, end time, duration.
+        usage (UsageSummary | None): Detailed usage summary including token counts, call counts, and cost.
         messages (list[dict]): The agent's memory, as a list of messages.
             <Deprecated version="1.22.0">
             Parameter 'messages' is deprecated and will be removed in version 1.25. Please use 'steps' instead.
@@ -213,8 +215,9 @@ class RunResult:
     steps: list[dict]
     token_usage: TokenUsage | None
     timing: Timing
+    usage: UsageSummary | None
 
-    def __init__(self, output=None, state=None, steps=None, token_usage=None, timing=None, messages=None):
+    def __init__(self, output=None, state=None, steps=None, token_usage=None, timing=None, usage=None, messages=None):
         # Handle deprecated 'messages' parameter
         if messages is not None:
             if steps is not None:
@@ -232,6 +235,7 @@ class RunResult:
         self.steps = steps
         self.token_usage = token_usage
         self.timing = timing
+        self.usage = usage
 
     @property
     def messages(self):
@@ -250,6 +254,7 @@ class RunResult:
             "steps": self.steps,
             "token_usage": self.token_usage.dict() if self.token_usage is not None else None,
             "timing": self.timing.dict(),
+            "usage": self.usage.dict() if self.usage is not None else None,
         }
 
 
@@ -527,12 +532,15 @@ You have been provided with these additional arguments, that you can access dire
 
             step_dicts = self.memory.get_full_steps()
 
+            usage_summary = self.model.usage_tracker.get_summary() if hasattr(self.model, "usage_tracker") else None
+
             return RunResult(
                 output=output,
                 token_usage=token_usage,
                 steps=step_dicts,
                 timing=Timing(start_time=run_start_time, end_time=time.time()),
                 state=state,
+                usage=usage_summary,
             )
 
         return output
@@ -668,6 +676,13 @@ You have been provided with these additional arguments, that you can access dire
                                 input_tokens = event.token_usage.input_tokens
                                 output_tokens += event.token_usage.output_tokens
                         yield event
+                if input_tokens > 0 or output_tokens > 0:
+                    if hasattr(self.model, "usage_tracker"):
+                        self.model.usage_tracker.record(
+                            input_tokens=input_tokens,
+                            output_tokens=output_tokens,
+                            model_id=self.model.model_id,
+                        )
             else:
                 plan_message = self.model.generate(input_messages, stop_sequences=["<end_plan>"])
                 plan_message_content = plan_message.content
@@ -726,6 +741,13 @@ You have been provided with these additional arguments, that you can access dire
                                 input_tokens = event.token_usage.input_tokens
                                 output_tokens += event.token_usage.output_tokens
                         yield event
+                if input_tokens > 0 or output_tokens > 0:
+                    if hasattr(self.model, "usage_tracker"):
+                        self.model.usage_tracker.record(
+                            input_tokens=input_tokens,
+                            output_tokens=output_tokens,
+                            model_id=self.model.model_id,
+                        )
             else:
                 plan_message = self.model.generate(input_messages, stop_sequences=["<end_plan>"])
                 plan_message_content = plan_message.content
@@ -1305,6 +1327,10 @@ class ToolCallingAgent(MultiStepAgent):
                         )
                         yield event
                 chat_message = agglomerate_stream_deltas(chat_message_stream_deltas)
+                if chat_message.token_usage and hasattr(self.model, "usage_tracker"):
+                    self.model.usage_tracker.record_token_usage(
+                        chat_message.token_usage, model_id=self.model.model_id
+                    )
             else:
                 chat_message: ChatMessage = self.model.generate(
                     input_messages,
@@ -1672,6 +1698,10 @@ class CodeAgent(MultiStepAgent):
                         )
                         yield event
                 chat_message = agglomerate_stream_deltas(chat_message_stream_deltas)
+                if chat_message.token_usage and hasattr(self.model, "usage_tracker"):
+                    self.model.usage_tracker.record_token_usage(
+                        chat_message.token_usage, model_id=self.model.model_id
+                    )
                 memory_step.model_output_message = chat_message
                 output_text = chat_message.content
             else:
