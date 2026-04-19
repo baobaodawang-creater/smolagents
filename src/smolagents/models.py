@@ -91,6 +91,52 @@ def remove_content_after_stop_sequences(content: str | None, stop_sequences: lis
     return content
 
 
+def _extract_token_usage(response: Any) -> TokenUsage | None:
+    """
+    Extract token usage from model API response.
+    
+    Unified helper to extract token usage information from various API responses.
+    Supports OpenAI-style, LiteLLM-style, and Anthropic/Bedrock-style response formats.
+
+    Args:
+        response: The API response object (may be an object with attributes or a dict).
+
+    Returns:
+        TokenUsage if usage info is found, None otherwise.
+    """
+    usage = None
+    
+    if hasattr(response, "usage") and response.usage is not None:
+        usage = response.usage
+    elif isinstance(response, dict) and "usage" in response:
+        usage = response["usage"]
+    
+    if usage is None:
+        return None
+    
+    input_tokens = None
+    output_tokens = None
+    
+    if hasattr(usage, "prompt_tokens"):
+        input_tokens = usage.prompt_tokens
+    elif isinstance(usage, dict) and "prompt_tokens" in usage:
+        input_tokens = usage["prompt_tokens"]
+    elif isinstance(usage, dict) and "inputTokens" in usage:
+        input_tokens = usage["inputTokens"]
+    
+    if hasattr(usage, "completion_tokens"):
+        output_tokens = usage.completion_tokens
+    elif isinstance(usage, dict) and "completion_tokens" in usage:
+        output_tokens = usage["completion_tokens"]
+    elif isinstance(usage, dict) and "outputTokens" in usage:
+        output_tokens = usage["outputTokens"]
+    
+    if input_tokens is not None and output_tokens is not None:
+        return TokenUsage(input_tokens=input_tokens, output_tokens=output_tokens)
+    
+    return None
+
+
 @dataclass
 class ChatMessageToolCallFunction:
     arguments: Any
@@ -1300,10 +1346,7 @@ class LiteLLMModel(ApiModel):
             content=content,
             tool_calls=response.choices[0].message.tool_calls,
             raw=response,
-            token_usage=TokenUsage(
-                input_tokens=response.usage.prompt_tokens,
-                output_tokens=response.usage.completion_tokens,
-            ),
+            token_usage=_extract_token_usage(response),
         )
 
     def generate_stream(
@@ -1582,10 +1625,7 @@ class InferenceClientModel(ApiModel):
             content=content,
             tool_calls=response.choices[0].message.tool_calls,
             raw=response,
-            token_usage=TokenUsage(
-                input_tokens=response.usage.prompt_tokens,
-                output_tokens=response.usage.completion_tokens,
-            ),
+            token_usage=_extract_token_usage(response),
         )
 
     def generate_stream(
@@ -2053,10 +2093,7 @@ class AmazonBedrockModel(ApiModel):
             content=content,
             tool_calls=response["output"]["message"]["tool_calls"],
             raw=response,
-            token_usage=TokenUsage(
-                input_tokens=response["usage"]["inputTokens"],
-                output_tokens=response["usage"]["outputTokens"],
-            ),
+            token_usage=_extract_token_usage(response),
         )
 
 

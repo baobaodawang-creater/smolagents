@@ -39,6 +39,7 @@ __all__ = [
     "TokenUsage",
     "Timing",
     "CostUsage",
+    "CostSummary",
     "CostTracker",
     "MODEL_PRICING",
     "calculate_cost",
@@ -46,22 +47,22 @@ __all__ = [
 
 
 MODEL_PRICING: dict[str, dict[str, float]] = {
-    "gpt-4o": {"input_per_million": 2.50, "output_per_million": 10.00},
-    "gpt-4o-2024-05-13": {"input_per_million": 5.00, "output_per_million": 15.00},
-    "gpt-4o-mini": {"input_per_million": 0.15, "output_per_million": 0.60},
-    "gpt-4o-mini-2024-07-18": {"input_per_million": 0.15, "output_per_million": 0.60},
-    "gpt-4-turbo": {"input_per_million": 10.00, "output_per_million": 30.00},
-    "gpt-4": {"input_per_million": 30.00, "output_per_million": 60.00},
-    "gpt-3.5-turbo": {"input_per_million": 0.50, "output_per_million": 1.50},
-    "claude-sonnet-4": {"input_per_million": 3.00, "output_per_million": 15.00},
-    "claude-3-5-sonnet": {"input_per_million": 3.00, "output_per_million": 15.00},
-    "claude-3-5-sonnet-20240620": {"input_per_million": 3.00, "output_per_million": 15.00},
-    "claude-3-5-sonnet-20241022": {"input_per_million": 3.00, "output_per_million": 15.00},
-    "claude-opus-4": {"input_per_million": 15.00, "output_per_million": 75.00},
-    "claude-3-opus": {"input_per_million": 15.00, "output_per_million": 75.00},
-    "claude-3-opus-20240229": {"input_per_million": 15.00, "output_per_million": 75.00},
-    "claude-3-haiku": {"input_per_million": 0.25, "output_per_million": 1.25},
-    "claude-3-7-sonnet": {"input_per_million": 3.00, "output_per_million": 15.00},
+    "gpt-4o": {"input": 2.50, "output": 10.00},
+    "gpt-4o-2024-05-13": {"input": 5.00, "output": 15.00},
+    "gpt-4o-mini": {"input": 0.15, "output": 0.60},
+    "gpt-4o-mini-2024-07-18": {"input": 0.15, "output": 0.60},
+    "gpt-4-turbo": {"input": 10.00, "output": 30.00},
+    "gpt-4": {"input": 30.00, "output": 60.00},
+    "gpt-3.5-turbo": {"input": 0.50, "output": 1.50},
+    "claude-sonnet-4": {"input": 3.00, "output": 15.00},
+    "claude-3-5-sonnet": {"input": 3.00, "output": 15.00},
+    "claude-3-5-sonnet-20240620": {"input": 3.00, "output": 15.00},
+    "claude-3-5-sonnet-20241022": {"input": 3.00, "output": 15.00},
+    "claude-opus-4": {"input": 15.00, "output": 75.00},
+    "claude-3-opus": {"input": 15.00, "output": 75.00},
+    "claude-3-opus-20240229": {"input": 15.00, "output": 75.00},
+    "claude-3-haiku": {"input": 0.25, "output": 1.25},
+    "claude-3-7-sonnet": {"input": 3.00, "output": 15.00},
 }
 
 
@@ -103,7 +104,7 @@ def calculate_cost(
     input_tokens: int,
     output_tokens: int,
     pricing: dict[str, dict[str, float]] | None = None,
-) -> tuple[float, bool]:
+) -> float:
     """
     Calculate the cost in USD for a model call.
     
@@ -114,7 +115,8 @@ def calculate_cost(
         pricing: Optional custom pricing dictionary. If None, uses default MODEL_PRICING.
     
     Returns:
-        Tuple of (cost_usd, model_found). If model not found, cost is 0 and model_found is False.
+        The estimated cost in USD. If the model is not found in pricing, returns 0.0
+        and issues a warning.
     """
     if pricing is None:
         pricing = MODEL_PRICING
@@ -122,13 +124,21 @@ def calculate_cost(
     normalized_model_id = _normalize_model_id(model_id)
     
     if normalized_model_id not in pricing:
-        return 0.0, False
+        warnings.warn(
+            f"Model '{model_id}' not found in pricing table. Cost will be recorded as $0.00.",
+            UserWarning,
+        )
+        return 0.0
     
     model_pricing = pricing[normalized_model_id]
-    input_cost = (input_tokens / 1_000_000) * model_pricing["input_per_million"]
-    output_cost = (output_tokens / 1_000_000) * model_pricing["output_per_million"]
     
-    return input_cost + output_cost, True
+    input_key = "input" if "input" in model_pricing else "input_per_million"
+    output_key = "output" if "output" in model_pricing else "output_per_million"
+    
+    input_cost = (input_tokens / 1_000_000) * model_pricing[input_key]
+    output_cost = (output_tokens / 1_000_000) * model_pricing[output_key]
+    
+    return input_cost + output_cost
 
 
 @dataclass
@@ -156,6 +166,89 @@ class CostUsage:
         }
 
 
+@dataclass
+class CostSummary:
+    """
+    Contains a summary of cost and token usage for an agent run.
+    
+    This dataclass provides a structured view of the total tokens used
+    and estimated costs incurred during an agent's execution.
+    """
+
+    model_id: str | None
+    total_input_tokens: int
+    total_output_tokens: int
+    total_tokens: int
+    total_cost_usd: float
+    call_count: int
+
+    def to_dict(self) -> dict[str, Any]:
+        """
+        Convert to dictionary format for backward compatibility.
+        
+        Returns:
+            A dictionary containing all the summary fields.
+        """
+        return {
+            "model_id": self.model_id,
+            "total_input_tokens": self.total_input_tokens,
+            "total_output_tokens": self.total_output_tokens,
+            "total_tokens": self.total_tokens,
+            "total_cost_usd": self.total_cost_usd,
+            "call_count": self.call_count,
+        }
+
+    def __getitem__(self, key: str) -> Any:
+        """
+        Support dict-like access for backward compatibility.
+        
+        This allows old code that used `cost_summary["total_tokens"]` to continue working.
+        """
+        return getattr(self, key)
+
+    def __contains__(self, key: object) -> bool:
+        """
+        Support 'in' operator for backward compatibility.
+        
+        This allows old code that used `"model_id" in cost_summary` to continue working.
+        """
+        if not isinstance(key, str):
+            return False
+        return hasattr(self, key)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        """
+        Support dict-like get() for backward compatibility.
+        """
+        return getattr(self, key, default)
+
+    def copy(self) -> dict[str, Any]:
+        """
+        Support dict-like copy() for backward compatibility.
+        
+        Returns a shallow copy of the dictionary representation.
+        """
+        return self.to_dict().copy()
+
+    def keys(self):
+        """
+        Support dict-like keys() for backward compatibility.
+        """
+        return self.to_dict().keys()
+
+    def values(self):
+        """
+        Support dict-like values() for backward compatibility.
+        """
+        return self.to_dict().values()
+
+    def items(self):
+        """
+        Support dict-like items() for backward compatibility.
+        """
+        return self.to_dict().items()
+
+
 class CostTracker:
     """
     Tracks token usage and estimated USD costs for model calls.
@@ -166,29 +259,30 @@ class CostTracker:
     
     Args:
         model_id: The default model ID to use for cost calculation.
-        custom_pricing: Optional custom pricing dictionary to override or
+        pricing: Optional custom pricing dictionary to override or
             extend the default MODEL_PRICING. The format should be:
-            `{"model_name": {"input_per_million": float, "output_per_million": float}}`
+            `{"model_name": {"input": float, "output": float}}`
+            where values are in USD per million tokens.
     """
 
     def __init__(
         self,
         model_id: str | None = None,
-        custom_pricing: dict[str, dict[str, float]] | None = None,
+        pricing: dict[str, dict[str, float]] | None = None,
     ):
         self.model_id = model_id
-        self.custom_pricing = custom_pricing or {}
+        self._pricing = pricing or {}
         
         self._total_input_tokens: int = 0
         self._total_output_tokens: int = 0
         self._total_cost_usd: float = 0.0
-        self._step_usages: list[CostUsage] = []
-        self._models_without_pricing: set[str] = set()
+        self._calls: list[CostUsage] = []
+        self._warned_models: set[str] = set()
 
     def _get_pricing(self) -> dict[str, dict[str, float]]:
         """Get the combined pricing dictionary."""
-        if self.custom_pricing:
-            return {**MODEL_PRICING, **self.custom_pricing}
+        if self._pricing:
+            return {**MODEL_PRICING, **self._pricing}
         return MODEL_PRICING
 
     def track_call(
@@ -218,23 +312,19 @@ class CostTracker:
                 UserWarning,
             )
             cost_usd = 0.0
-            model_found = False
         else:
-            cost_usd, model_found = calculate_cost(
+            normalized_model = _normalize_model_id(actual_model_id)
+            pricing = self._get_pricing()
+            
+            if normalized_model not in pricing and actual_model_id not in self._warned_models:
+                self._warned_models.add(actual_model_id)
+            
+            cost_usd = calculate_cost(
                 actual_model_id,
                 input_tokens,
                 output_tokens,
-                pricing=self._get_pricing(),
+                pricing=pricing,
             )
-            
-            if not model_found and actual_model_id not in self._models_without_pricing:
-                self._models_without_pricing.add(actual_model_id)
-                warnings.warn(
-                    f"Model '{actual_model_id}' not found in pricing table. "
-                    f"Recording token counts but cost will be $0.00. "
-                    f"You can add custom pricing via the custom_pricing parameter.",
-                    UserWarning,
-                )
         
         usage = CostUsage(
             input_tokens=input_tokens,
@@ -246,7 +336,7 @@ class CostTracker:
         self._total_input_tokens += input_tokens
         self._total_output_tokens += output_tokens
         self._total_cost_usd += cost_usd
-        self._step_usages.append(usage)
+        self._calls.append(usage)
         
         return usage
 
@@ -271,32 +361,59 @@ class CostTracker:
         return self._total_cost_usd
 
     @property
-    def step_usages(self) -> list[CostUsage]:
+    def call_count(self) -> int:
+        """Number of tracked calls."""
+        return len(self._calls)
+
+    @property
+    def calls(self) -> list[CostUsage]:
         """List of CostUsage for each tracked call."""
-        return list(self._step_usages)
+        return list(self._calls)
+
+    @property
+    def step_usages(self) -> list[CostUsage]:
+        """List of CostUsage for each tracked call (alias for calls)."""
+        return self._calls
 
     def get_summary(self) -> dict[str, Any]:
         """
         Get a summary of all tracked usage and costs.
         
         Returns:
-            A dictionary with total counts and per-step details.
+            A dictionary with total counts.
         """
         return {
+            "model_id": self.model_id,
             "total_input_tokens": self._total_input_tokens,
             "total_output_tokens": self._total_output_tokens,
             "total_tokens": self.total_tokens,
             "total_cost_usd": self._total_cost_usd,
-            "step_count": len(self._step_usages),
-            "steps": [usage.dict() for usage in self._step_usages],
+            "call_count": len(self._calls),
         }
+
+    def get_cost_summary(self) -> CostSummary:
+        """
+        Get a CostSummary dataclass of all tracked usage and costs.
+        
+        Returns:
+            A CostSummary dataclass with total counts.
+        """
+        return CostSummary(
+            model_id=self.model_id,
+            total_input_tokens=self._total_input_tokens,
+            total_output_tokens=self._total_output_tokens,
+            total_tokens=self.total_tokens,
+            total_cost_usd=self._total_cost_usd,
+            call_count=len(self._calls),
+        )
 
     def reset(self) -> None:
         """Reset all tracked counters and history."""
         self._total_input_tokens = 0
         self._total_output_tokens = 0
         self._total_cost_usd = 0.0
-        self._step_usages = []
+        self._calls = []
+        self._warned_models = set()
 
 
 @dataclass

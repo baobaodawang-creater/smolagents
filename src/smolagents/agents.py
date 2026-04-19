@@ -73,6 +73,7 @@ from .models import (
 from .monitoring import (
     YELLOW_HEX,
     AgentLogger,
+    CostSummary,
     CostTracker,
     LogLevel,
     Monitor,
@@ -360,20 +361,23 @@ class MultiStepAgent(ABC):
         self.stream_outputs = False
 
     @property
-    def cost_summary(self) -> dict[str, Any]:
+    def cost_summary(self) -> CostSummary:
         """
         Get a summary of the token usage and estimated costs for the current/last run.
         
         Returns:
-            A dictionary containing:
+            A CostSummary dataclass containing:
+            - model_id: The model ID used for cost calculation
             - total_input_tokens: Total input/prompt tokens used
             - total_output_tokens: Total output/completion tokens used
             - total_tokens: Total tokens (input + output)
             - total_cost_usd: Total estimated cost in USD
-            - step_count: Number of steps tracked
-            - steps: Detailed per-step usage information
+            - call_count: Number of model calls tracked
+            
+            The CostSummary dataclass also supports dict-like access for backward
+            compatibility (e.g., cost_summary["total_tokens"]) and has a to_dict() method.
         """
-        return self.cost_tracker.get_summary()
+        return self.cost_tracker.get_cost_summary()
 
     @property
     def system_prompt(self) -> str:
@@ -694,17 +698,19 @@ You have been provided with these additional arguments, that you can access dire
             f"Total tokens: {self.cost_tracker.total_tokens} "
             f"(input: {self.cost_tracker.total_input_tokens}, output: {self.cost_tracker.total_output_tokens})."
         )
-        final_answer = self.provide_final_answer(task)
+        final_answer_content = (
+            f"Task terminated due to budget limit. {budget_exceeded_msg}"
+        )
         final_memory_step = ActionStep(
             step_number=self.step_number,
             error=AgentBudgetExceededError(budget_exceeded_msg, self.logger),
             timing=Timing(start_time=action_step_start_time, end_time=time.time()),
-            token_usage=final_answer.token_usage,
+            token_usage=None,
         )
-        final_memory_step.action_output = final_answer.content
-        self._finalize_step(final_memory_step)
+        final_memory_step.action_output = final_answer_content
+        self.step_callbacks.callback(final_memory_step, agent=self)
         self.memory.steps.append(final_memory_step)
-        return final_answer.content
+        return final_answer_content
 
     def _generate_planning_step(
         self, task, is_first_step: bool, step: int

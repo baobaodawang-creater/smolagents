@@ -2631,9 +2631,10 @@ def test_tool_calling_agents_raises_agent_execution_error_when_tool_raises():
 
 
 class FakeHighTokenModel(Model):
-    def __init__(self, tokens_per_call: tuple[int, int] = (1000000, 500000)):
+    def __init__(self, tokens_per_call: tuple[int, int] = (1000000, 500000), model_id: str = "gpt-4o"):
         self.tokens_per_call = tokens_per_call
         self.call_count = 0
+        self.model_id = model_id
 
     def generate(self, messages, tools_to_call_from=None, **kwargs):
         self.call_count += 1
