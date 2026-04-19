@@ -73,6 +73,7 @@ from .models import (
 from .monitoring import (
     YELLOW_HEX,
     AgentLogger,
+    CostTracker,
     LogLevel,
     Monitor,
     TokenUsage,
@@ -80,6 +81,7 @@ from .monitoring import (
 from .remote_executors import BlaxelExecutor, DockerExecutor, E2BExecutor, ModalExecutor, WasmExecutor
 from .tools import BaseTool, Tool, validate_tool_arguments
 from .utils import (
+    AgentBudgetExceededError,
     AgentError,
     AgentExecutionError,
     AgentGenerationError,
@@ -276,6 +278,9 @@ class MultiStepAgent(ABC):
         prompt_templates ([`~agents.PromptTemplates`], *optional*): Prompt templates.
         instructions (`str`, *optional*): Custom instructions for the agent, will be inserted in the system prompt.
         max_steps (`int`, default `20`): Maximum number of steps the agent can take to solve the task.
+        max_cost_usd (`float`, *optional*): Maximum cost in USD that the agent can spend on LLM calls.
+            If set, the agent will raise `AgentBudgetExceededError` when the estimated cost exceeds this value.
+            Defaults to `None` (no budget limit).
         add_base_tools (`bool`, default `False`): Whether to add the base tools to the agent's tools.
         verbosity_level (`LogLevel`, default `LogLevel.INFO`): Level of verbosity of the agent's logs.
         managed_agents (`list`, *optional*): Managed agents that the agent can call.
@@ -298,6 +303,7 @@ class MultiStepAgent(ABC):
         prompt_templates: PromptTemplates | None = None,
         instructions: str | None = None,
         max_steps: int = 20,
+        max_cost_usd: float | None = None,
         add_base_tools: bool = False,
         verbosity_level: LogLevel = LogLevel.INFO,
         managed_agents: list | None = None,
@@ -326,6 +332,7 @@ class MultiStepAgent(ABC):
                         )
 
         self.max_steps = max_steps
+        self.max_cost_usd = max_cost_usd
         self.step_number = 0
         self.planning_interval = planning_interval
         self.state: dict[str, Any] = {}
@@ -348,8 +355,25 @@ class MultiStepAgent(ABC):
             self.logger = logger
 
         self.monitor = Monitor(self.model, self.logger)
+        self.cost_tracker = CostTracker(model_id=getattr(self.model, "model_id", None))
         self._setup_step_callbacks(step_callbacks)
         self.stream_outputs = False
+
+    @property
+    def cost_summary(self) -> dict[str, Any]:
+        """
+        Get a summary of the token usage and estimated costs for the current/last run.
+        
+        Returns:
+            A dictionary containing:
+            - total_input_tokens: Total input/prompt tokens used
+            - total_output_tokens: Total output/completion tokens used
+            - total_tokens: Total tokens (input + output)
+            - total_cost_usd: Total estimated cost in USD
+            - step_count: Number of steps tracked
+            - steps: Detailed per-step usage information
+        """
+        return self.cost_tracker.get_summary()
 
     @property
     def system_prompt(self) -> str:
@@ -478,6 +502,7 @@ You have been provided with these additional arguments, that you can access dire
         if reset:
             self.memory.reset()
             self.monitor.reset()
+            self.cost_tracker.reset()
 
         self.logger.log_task(
             content=self.task.strip(),
@@ -603,6 +628,11 @@ You have been provided with these additional arguments, that you can access dire
                 yield action_step
                 self.step_number += 1
 
+            if isinstance(action_step.error, AgentBudgetExceededError):
+                final_answer = self._handle_budget_exceeded(task)
+                returned_final_answer = True
+                raise action_step.error
+
         if not returned_final_answer and self.step_number == max_steps + 1:
             final_answer = self._handle_max_steps_reached(task)
             yield action_step
@@ -620,6 +650,27 @@ You have been provided with these additional arguments, that you can access dire
     def _finalize_step(self, memory_step: ActionStep | PlanningStep | FinalAnswerStep):
         if not isinstance(memory_step, FinalAnswerStep):
             memory_step.timing.end_time = time.time()
+        
+        if not isinstance(memory_step, FinalAnswerStep) and memory_step.token_usage is not None:
+            self.cost_tracker.track_call(
+                input_tokens=memory_step.token_usage.input_tokens,
+                output_tokens=memory_step.token_usage.output_tokens,
+            )
+            
+            if (
+                self.max_cost_usd is not None 
+                and self.cost_tracker.total_cost_usd > self.max_cost_usd 
+                and memory_step.error is None
+            ):
+                memory_step.error = AgentBudgetExceededError(
+                    f"Budget exceeded: estimated cost ${self.cost_tracker.total_cost_usd:.4f} "
+                    f"exceeds max cost ${self.max_cost_usd:.4f}. "
+                    f"Total tokens used: {self.cost_tracker.total_tokens} "
+                    f"(input: {self.cost_tracker.total_input_tokens}, "
+                    f"output: {self.cost_tracker.total_output_tokens}).",
+                    self.logger,
+                )
+        
         self.step_callbacks.callback(memory_step, agent=self)
 
     def _handle_max_steps_reached(self, task: str) -> Any:
@@ -628,6 +679,25 @@ You have been provided with these additional arguments, that you can access dire
         final_memory_step = ActionStep(
             step_number=self.step_number,
             error=AgentMaxStepsError("Reached max steps.", self.logger),
+            timing=Timing(start_time=action_step_start_time, end_time=time.time()),
+            token_usage=final_answer.token_usage,
+        )
+        final_memory_step.action_output = final_answer.content
+        self._finalize_step(final_memory_step)
+        self.memory.steps.append(final_memory_step)
+        return final_answer.content
+
+    def _handle_budget_exceeded(self, task: str) -> Any:
+        action_step_start_time = time.time()
+        budget_exceeded_msg = (
+            f"Budget exceeded. Used ${self.cost_tracker.total_cost_usd:.4f} of ${self.max_cost_usd:.4f} budget. "
+            f"Total tokens: {self.cost_tracker.total_tokens} "
+            f"(input: {self.cost_tracker.total_input_tokens}, output: {self.cost_tracker.total_output_tokens})."
+        )
+        final_answer = self.provide_final_answer(task)
+        final_memory_step = ActionStep(
+            step_number=self.step_number,
+            error=AgentBudgetExceededError(budget_exceeded_msg, self.logger),
             timing=Timing(start_time=action_step_start_time, end_time=time.time()),
             token_usage=final_answer.token_usage,
         )

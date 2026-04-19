@@ -71,10 +71,12 @@ from smolagents.monitoring import AgentLogger, LogLevel, Timing, TokenUsage
 from smolagents.tools import Tool, tool
 from smolagents.utils import (
     BASE_BUILTIN_MODULES,
+    AgentBudgetExceededError,
     AgentExecutionError,
     AgentGenerationError,
     AgentToolExecutionError,
 )
+from smolagents.monitoring import CostTracker, MODEL_PRICING
 
 
 @dataclass
@@ -2626,3 +2628,170 @@ def test_tool_calling_agents_raises_agent_execution_error_when_tool_raises():
     agent = ToolCallingAgent(model=FakeToolCallModel(), tools=[_sample_tool])
     with pytest.raises(AgentExecutionError):
         agent.execute_tool_call(_sample_tool.name, "sample")
+
+
+class FakeHighTokenModel(Model):
+    def __init__(self, tokens_per_call: tuple[int, int] = (1000000, 500000)):
+        self.tokens_per_call = tokens_per_call
+        self.call_count = 0
+
+    def generate(self, messages, tools_to_call_from=None, **kwargs):
+        self.call_count += 1
+        
+        if self.call_count == 1 and tools_to_call_from is not None:
+            return ChatMessage(
+                role=MessageRole.ASSISTANT,
+                content="Let me think about this task.",
+                tool_calls=[
+                    ChatMessageToolCall(
+                        id="fake_id",
+                        type="function",
+                        function=ChatMessageToolCallFunction(
+                            name="final_answer", arguments={"answer": "This is the final answer."}
+                        ),
+                    )
+                ],
+                token_usage=TokenUsage(
+                    input_tokens=self.tokens_per_call[0],
+                    output_tokens=self.tokens_per_call[1]
+                ),
+            )
+        else:
+            return ChatMessage(
+                role=MessageRole.ASSISTANT,
+                content="""<code>
+final_answer('This is the final answer.')
+</code>""",
+                token_usage=TokenUsage(
+                    input_tokens=self.tokens_per_call[0],
+                    output_tokens=self.tokens_per_call[1]
+                ),
+            )
+
+
+class TestAgentBudgetTracking:
+    def test_agent_cost_summary_available(self):
+        agent = ToolCallingAgent(
+            tools=[],
+            model=FakeLLMModel(),
+            max_steps=1,
+        )
+        
+        agent.run("Fake task")
+        
+        summary = agent.cost_summary
+        
+        assert "model_id" in summary
+        assert "total_tokens" in summary
+        assert "total_input_tokens" in summary
+        assert "total_output_tokens" in summary
+        assert "total_cost_usd" in summary
+        assert "call_count" in summary
+        
+        assert summary["total_input_tokens"] == 10
+        assert summary["total_output_tokens"] == 20
+        assert summary["total_tokens"] == 30
+
+    def test_agent_budget_exceeded_throws_error(self):
+        input_tokens = 1000000
+        output_tokens = 500000
+        
+        gpt4o_pricing = MODEL_PRICING["gpt-4o"]
+        expected_cost = (gpt4o_pricing["input"] / 1000000 * input_tokens) + \
+                        (gpt4o_pricing["output"] / 1000000 * output_tokens)
+        
+        low_budget = expected_cost * 0.5
+        
+        agent = ToolCallingAgent(
+            tools=[],
+            model=FakeHighTokenModel(tokens_per_call=(input_tokens, output_tokens)),
+            max_steps=2,
+            max_cost_usd=low_budget,
+        )
+        
+        with pytest.raises(AgentBudgetExceededError) as exc_info:
+            agent.run("Fake task")
+        
+        error_message = str(exc_info.value)
+        assert "Budget exceeded" in error_message
+        assert f"${low_budget:.4f}" in error_message
+        
+        assert agent.cost_summary["total_cost_usd"] > low_budget
+        assert agent.cost_summary["total_input_tokens"] == input_tokens
+        assert agent.cost_summary["total_output_tokens"] == output_tokens
+
+    def test_agent_budget_not_exceeded_no_error(self):
+        input_tokens = 100
+        output_tokens = 50
+        
+        gpt4o_pricing = MODEL_PRICING["gpt-4o"]
+        expected_cost = (gpt4o_pricing["input"] / 1000000 * input_tokens) + \
+                        (gpt4o_pricing["output"] / 1000000 * output_tokens)
+        
+        high_budget = expected_cost * 100
+        
+        agent = ToolCallingAgent(
+            tools=[],
+            model=FakeHighTokenModel(tokens_per_call=(input_tokens, output_tokens)),
+            max_steps=1,
+            max_cost_usd=high_budget,
+        )
+        
+        result = agent.run("Fake task")
+        
+        assert result is not None
+        assert agent.cost_summary["total_cost_usd"] <= high_budget
+
+    def test_agent_budget_none_no_limit(self):
+        agent = ToolCallingAgent(
+            tools=[],
+            model=FakeLLMModel(),
+            max_steps=1,
+            max_cost_usd=None,
+        )
+        
+        result = agent.run("Fake task")
+        
+        assert result is not None
+        assert agent.cost_summary["total_cost_usd"] >= 0
+
+    def test_agent_cost_tracker_reset_between_runs(self):
+        agent = ToolCallingAgent(
+            tools=[],
+            model=FakeLLMModel(),
+            max_steps=1,
+        )
+        
+        agent.run("First task")
+        summary_after_first = agent.cost_summary.copy()
+        
+        agent.run("Second task", reset=True)
+        summary_after_second = agent.cost_summary
+        
+        assert summary_after_second["call_count"] == 1
+        assert summary_after_second["total_input_tokens"] == 10
+        assert summary_after_second["total_output_tokens"] == 20
+
+    def test_agent_without_token_usage(self):
+        class FakeModelNoTokenUsage(Model):
+            def generate(self, messages, tools_to_call_from=None, **kwargs):
+                return ChatMessage(
+                    role=MessageRole.ASSISTANT,
+                    content="""<code>
+final_answer('Done')
+</code>""",
+                    token_usage=None,
+                )
+        
+        agent = CodeAgent(
+            tools=[],
+            model=FakeModelNoTokenUsage(),
+            max_steps=1,
+            max_cost_usd=10.0,
+        )
+        
+        result = agent.run("Fake task")
+        
+        assert result == "Done"
+        assert agent.cost_summary["total_tokens"] == 0
+        assert agent.cost_summary["total_cost_usd"] == 0.0

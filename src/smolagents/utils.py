@@ -38,7 +38,11 @@ if TYPE_CHECKING:
     from smolagents.memory import AgentLogger
 
 
-__all__ = ["AgentError"]
+__all__ = [
+    "AgentError",
+    "AgentBudgetExceededError",
+]
+
 
 
 @lru_cache
@@ -114,7 +118,13 @@ class AgentExecutionError(AgentError):
 
 
 class AgentMaxStepsError(AgentError):
-    """Exception raised for errors in execution in the agent"""
+    """Exception raised when agent reaches maximum number of steps"""
+
+    pass
+
+
+class AgentBudgetExceededError(AgentError):
+    """Exception raised when agent exceeds its cost budget"""
 
     pass
 
