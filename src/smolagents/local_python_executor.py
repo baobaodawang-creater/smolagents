@@ -330,10 +330,52 @@ def get_iterable(obj):
 
 
 def fix_final_answer_code(code: str) -> str:
-    """
-    Sometimes an LLM can try to assign a variable to final_answer, which would break the final_answer() tool.
-    This function fixes this behaviour by replacing variable assignments to final_answer with final_answer_variable,
-    while preserving function calls to final_answer().
+    """Fix LLM confusion between `final_answer` as variable vs function call.
+
+    **Problem:** LLMs often write `final_answer = "result"` (variable assignment)
+    instead of `final_answer("result")` (function call). This would:
+    1. Overwrite the `final_answer` tool in state
+    2. Prevent the agent from properly terminating
+
+    **Solution:** Rename variable usages while preserving function calls.
+
+    **Transformation Rules:**
+    | Input | Output | Notes |
+    |-------|--------|-------|
+    | `final_answer = 42` | `final_answer_variable = 42` | Variable assignment |
+    | `print(final_answer)` | `print(final_answer_variable)` | Variable usage |
+    | `final_answer(42)` | `final_answer(42)` | **Preserved** - function call |
+    | `obj.final_answer` | `obj.final_answer` | **Preserved** - object attribute |
+
+    **Safety Check:** Only modifies code if BOTH conditions are true:
+    1. `final_answer(` appears somewhere (function call exists)
+    2. `final_answer =` appears somewhere (assignment exists)
+    This prevents accidental modification when only one pattern exists.
+
+    Args:
+        code: The Python code string to potentially fix.
+
+    Returns:
+        Modified code string with variable usages renamed, or original
+        code if no fix was needed/safe to apply.
+
+    Example:
+        ```python
+        # LLM mistakenly writes both assignment and call
+        code = '''
+        final_answer = calculate_result()  # BAD: overwrites tool
+        final_answer(final_answer)         # Would fail after assignment
+        '''
+
+        fixed = fix_final_answer_code(code)
+        # Result:
+        # final_answer_variable = calculate_result()
+        # final_answer(final_answer_variable)
+        ```
+
+    See also:
+        - `FinalAnswerException`: The mechanism used for early termination
+        - `evaluate_python_code()`: Where `final_answer` is wrapped to raise exception
     """
     # First, find if there's a direct assignment to final_answer
     # Use word boundary and negative lookbehind to ensure it's not an object attribute
@@ -1421,25 +1463,97 @@ def evaluate_ast(
     custom_tools: dict[str, Callable],
     authorized_imports: list[str] = BASE_BUILTIN_MODULES,
 ):
-    """
-    Evaluate an abstract syntax tree using the content of the variables stored in a state and only evaluating a given
-    set of functions.
+    """Recursively evaluate a single AST node in the sandbox environment.
 
-    This function will recurse through the nodes of the tree provided.
+    **This is the core workhorse of smolagents' AST interpreter.**
+
+    **Design:** Pattern-matching dispatch on AST node types. Instead of one
+    monolithic function, it delegates to specialized helpers (`evaluate_call`,
+    `evaluate_assign`, etc.) for most complex node types.
+
+    **Security Checks (per call):**
+    1. Increment `_operations_count` and check against `MAX_OPERATIONS`
+    2. The `@safer_eval` decorator validates returned values aren't dangerous
+       modules/functions
+
+    **Supported AST Node Types (40+):**
+    | Category | Examples |
+    |----------|----------|
+    | Statements | `Assign`, `If`, `For`, `While`, `Try`, `With`, `Raise` |
+    | Expressions | `Call`, `Name`, `Constant`, `BinOp`, `Compare`, `Attribute` |
+    | Literals | `List`, `Dict`, `Tuple`, `Set`, `JoinedStr` (f-strings) |
+    | Comprehensions | `ListComp`, `DictComp`, `SetComp`, `GeneratorExp` |
+    | Definitions | `FunctionDef`, `ClassDef`, `Lambda` |
+    | Control Flow | `Break`, `Continue`, `Return` (via exceptions) |
+    | Imports | `Import`, `ImportFrom` (checks `authorized_imports`) |
+
+    **Name Lookup Priority (for `ast.Name`):**
+    1. `state` - User variables (from assignments in code)
+    2. `static_tools` - Tools/builtins (**WRITE-PROTECTED**: assignment raises error)
+    3. `custom_tools` - Custom functions (can be shadowed by state)
+    4. `ERRORS` - Exception types (`ValueError`, `TypeError`, etc.)
+
+    **Important:** The distinction between `static_tools` and `custom_tools`:
+    - `static_tools`: Assignment to these names **raises `InterpreterError`**
+      (e.g., `print = 5` fails because `print` is in `BASE_PYTHON_TOOLS`)
+    - `custom_tools`: Can be shadowed by user code (assignment goes to `state`,
+      and subsequent lookups find the `state` version first)
+    - `state`: User-assigned variables, highest lookup priority
+
+    **Special Internal Exceptions:**
+    - `FinalAnswerException`: Raised when `final_answer()` is called
+    - `BreakException` / `ContinueException`: For loop control flow
+    - `ReturnException`: For function return values
 
     Args:
-        expression (`ast.AST`):
-            The code to evaluate, as an abstract syntax tree.
-        state (`Dict[str, Any]`):
-            A dictionary mapping variable names to values. The `state` is updated if need be when the evaluation
-            encounters assignments.
-        static_tools (`Dict[str, Callable]`):
-            Functions that may be called during the evaluation. Trying to change one of these static_tools will raise an error.
-        custom_tools (`Dict[str, Callable]`):
-            Functions that may be called during the evaluation. These custom_tools can be overwritten.
-        authorized_imports (`List[str]`):
-            The list of modules that can be imported by the code. By default, only a few safe modules are allowed.
-            If it contains "*", it will authorize any import. Use this at your own risk!
+        expression: A single AST node to evaluate (from `ast.parse()`).
+        state: Dictionary holding user variables. Modified in-place for assignments.
+            Contains special keys: `"_operations_count"`, `"_print_outputs"`.
+        static_tools: Read-only tools/functions. Assignment to these names raises error.
+        custom_tools: Overwritable functions. Lower priority than `static_tools`.
+        authorized_imports: List of modules allowed for `import` statements.
+
+    Returns:
+        `Any`: The result of evaluating this AST node. Type depends on node type:
+        - `ast.Constant`: The literal value (`int`, `str`, `float`, etc.)
+        - `ast.Name`: The value from `state`/`static_tools`/`custom_tools`
+        - `ast.Call`: The return value of the function call
+        - `ast.Assign`: The assigned value
+        - Compound types (`List`, `Dict`, etc.): The constructed Python object
+
+    Raises:
+        InterpreterError: If node type is unsupported, security check fails,
+            or evaluation encounters an error.
+        Various internal exceptions: `FinalAnswerException`, `BreakException`,
+            `ContinueException`, `ReturnException` for control flow.
+
+    Example:
+        ```python
+        import ast
+
+        state = {"x": 5, "y": 3}
+        tools = {"print": custom_print}
+        custom_tools = {}
+
+        # Evaluate "x + y"
+        tree = ast.parse("x + y")
+        node = tree.body[0].value  # ast.BinOp
+        result = evaluate_ast(node, state, tools, custom_tools, authorized_imports=[])
+        # result = 8
+
+        # Evaluate "z = x * 2"
+        tree2 = ast.parse("z = x * 2")
+        assign_node = tree2.body[0]  # ast.Assign
+        result2 = evaluate_ast(assign_node, state, tools, custom_tools, authorized_imports=[])
+        # result2 = 10
+        # state now has "z": 10
+        ```
+
+    See also:
+        - `evaluate_python_code()`: Higher-level wrapper that parses code and iterates
+        - `@safer_eval`: Decorator that validates return values aren't dangerous
+        - `evaluate_call()`: Function call evaluation (most complex handler)
+        - `evaluate_name()`: Variable lookup with priority ordering
     """
     if state.setdefault("_operations_count", {"counter": 0})["counter"] >= MAX_OPERATIONS:
         raise InterpreterError(
@@ -1589,27 +1703,82 @@ def evaluate_python_code(
     max_print_outputs_length: int = DEFAULT_MAX_LEN_OUTPUT,
     timeout_seconds: int | None = MAX_EXECUTION_TIME_SECONDS,
 ):
-    """
-    Evaluate a python expression using the content of the variables stored in a state and only evaluating a given set
-    of functions.
+    """Execute Python code using AST interpretation (NOT exec/eval).
 
-    This function will recurse through the nodes of the tree provided.
+    **Core Design Philosophy:**
+    Instead of using `exec()` or `eval()` which execute code directly,
+    this function builds an Abstract Syntax Tree (AST) and recursively
+    evaluates each node. This enables fine-grained security control.
+
+    **Security Features:**
+    1. **Import Restrictions:** Only `authorized_imports` can be imported
+    2. **Builtin Filtering:** Dangerous functions like `eval()`, `exec()`, `os.system()` are blocked
+    3. **Operation Counting:** `MAX_OPERATIONS = 10_000_000` prevents infinite loops
+    4. **Timeout Protection:** `timeout_seconds` limits execution time
+    5. **Dunder Protection:** Access to `__dunder__` attributes is blocked
+
+    **Execution Flow:**
+    1. Parse code string → `ast.AST` tree
+    2. Initialize sandbox state with `_print_outputs` and `_operations_count`
+    3. Wrap `final_answer` in static_tools to raise `FinalAnswerException`
+    4. Iterate through AST nodes, delegating to `evaluate_ast()` for each
+    5. Catch `FinalAnswerException` if `final_answer()` was called
+    6. Return (result, is_final_answer_flag)
+
+    **State Persistence:**
+    The `state` dictionary is modified **in-place** and should be reused across
+    multiple calls to simulate a REPL-like experience where variables persist.
 
     Args:
-        code (`str`):
-            The code to evaluate.
-        static_tools (`Dict[str, Callable]`):
-            The functions that may be called during the evaluation. These can also be agents in a multiagent setting.
-            These tools cannot be overwritten in the code: any assignment to their name will raise an error.
-        custom_tools (`Dict[str, Callable]`):
-            The functions that may be called during the evaluation.
-            These tools can be overwritten in the code: any assignment to their name will overwrite them.
-        state (`Dict[str, Any]`):
-            A dictionary mapping variable names to values. The `state` should contain the initial inputs but will be
-            updated by this function to contain all variables as they are evaluated.
-            The print outputs will be stored in the state under the key "_print_outputs".
-        timeout_seconds (`int`, *optional*, defaults to `MAX_EXECUTION_TIME_SECONDS`):
-            Maximum time in seconds allowed for code execution. Set to `None` to disable timeout.
+        code: The Python code string to execute.
+        static_tools: Functions/tools available to the code. These CANNOT be
+            overwritten by variable assignments in the code. Includes things like
+            `final_answer()`, `web_search()`, other agents, and safe builtins.
+        custom_tools: Functions that CAN be overwritten by the code. Lower priority
+            than `static_tools` during name lookup.
+        state: Dictionary holding variable state. Modified in-place during execution.
+            Special keys used internally:
+            - `"_print_outputs"`: Captures `print()` output
+            - `"_operations_count"`: Tracks operations for infinite loop protection
+        authorized_imports: List of module names allowed for import. Use `"*"` to
+            allow all imports (NOT recommended for untrusted code).
+        max_print_outputs_length: Maximum length for captured print outputs. Longer
+            outputs will be truncated.
+        timeout_seconds: Maximum execution time in seconds. Set to `None` to disable.
+
+    Returns:
+        `tuple[Any, bool]`: A 2-tuple containing:
+            - **result** (`Any`): The last expression's value, or the argument passed
+              to `final_answer()` if it was called
+            - **is_final_answer** (`bool`): `True` if `final_answer()` was called
+              (task complete), `False` otherwise
+
+    Raises:
+        InterpreterError: If parsing fails, execution fails, or a security policy
+            is violated (e.g., unauthorized import, dangerous builtin access)
+
+    Example:
+        ```python
+        state = {"x": 5}
+        tools = {"final_answer": lambda x: x}
+
+        # Normal execution
+        code1 = "y = x + 3; print(y); y"
+        result1, is_final1 = evaluate_python_code(code1, tools, state=state)
+        # result1 = 8, is_final1 = False
+        # state now has "y": 8, "_print_outputs" has "8"
+
+        # With final_answer
+        code2 = "final_answer(y * 2)"
+        result2, is_final2 = evaluate_python_code(code2, tools, state=state)
+        # result2 = 16, is_final2 = True (execution stops immediately)
+        ```
+
+    See also:
+        - `evaluate_ast()`: Node-level evaluation workhorse
+        - `LocalPythonExecutor`: Higher-level wrapper that maintains state
+        - `FinalAnswerException`: Early termination mechanism
+        - `@safer_eval`: Security decorator for result validation
     """
     try:
         expression = ast.parse(code)
@@ -1669,20 +1838,97 @@ def evaluate_python_code(
 
 @dataclass
 class CodeOutput:
+    """Result container for code execution.
+
+    Returned by `PythonExecutor.__call__()` after executing code in the sandbox.
+
+    Attributes:
+        output: The actual return value from code execution. This is:
+            - The last expression's value if `final_answer()` was NOT called
+            - The argument passed to `final_answer()` if it WAS called
+        logs: Captured `print()` output from the code as a string.
+            Stored in `state["_print_outputs"]` during execution.
+        is_final_answer: Flag indicating whether `final_answer()` was called.
+            When `True`, the agent's task is complete and `output` is the final answer.
+            When `False`, execution completed normally but the task may continue.
+    """
+
     output: Any
     logs: str
     is_final_answer: bool
 
 
 class PythonExecutor(ABC):
-    @abstractmethod
-    def send_tools(self, tools: dict[str, Tool]) -> None: ...
+    """Abstract base class for Python code execution backends.
+
+    The executor interface decouples `CodeAgent` from the actual execution mechanism.
+    Different implementations can run code locally, in a Docker container, on a remote server, etc.
+
+    **Lifecycle:**
+    1. Initialize executor
+    2. Call `send_tools()` to make tools/functions available
+    3. Call `send_variables()` to inject initial variables
+    4. Call `__call__()` repeatedly to execute code (state persists between calls)
+
+    See also:
+        `LocalPythonExecutor`: The default implementation using AST interpretation
+    """
 
     @abstractmethod
-    def send_variables(self, variables: dict[str, Any]) -> None: ...
+    def send_tools(self, tools: dict[str, Tool]) -> None:
+        """Make tools available to the code execution environment.
+
+        Tools are typically:
+        - `final_answer()`: Special function to signal task completion
+        - User-defined tools: Custom functions for web search, file I/O, etc.
+        - Managed agents: Other agents this agent can delegate to
+
+        Tools should be **read-only** from the code's perspective - assignments
+        to tool names should raise an error.
+
+        Args:
+            tools: Dictionary mapping tool names to `Tool` objects or callables.
+                These are merged with `BASE_PYTHON_TOOLS` (safe builtins).
+        """
+        ...
 
     @abstractmethod
-    def __call__(self, code_action: str) -> CodeOutput: ...
+    def send_variables(self, variables: dict[str, Any]) -> None:
+        """Inject initial variables into the execution state.
+
+        Called before the first `__call__()` to set up task inputs.
+        Variables become accessible in the code by their dictionary keys.
+
+        Unlike tools, variables **can** be overwritten by the code.
+
+        Args:
+            variables: Dictionary of variable_name -> value to inject.
+                Values can be any Python object (int, str, list, custom classes, etc.).
+        """
+        ...
+
+    @abstractmethod
+    def __call__(self, code_action: str) -> CodeOutput:
+        """Execute Python code and return the result.
+
+        This is the main entry point for code execution. State (variables,
+        function definitions, imported modules) should persist between calls.
+
+        Args:
+            code_action: String of Python code to execute. Will be parsed
+                and interpreted according to the implementation's security rules.
+
+        Returns:
+            `CodeOutput`: Container with:
+                - `output`: The return value or final answer
+                - `logs`: Captured print output
+                - `is_final_answer`: Whether `final_answer()` was called
+
+        Raises:
+            InterpreterError: If parsing fails, a security policy is violated,
+                or execution encounters an unhandled exception.
+        """
+        ...
 
 
 class LocalPythonExecutor(PythonExecutor):
@@ -1745,6 +1991,48 @@ class LocalPythonExecutor(PythonExecutor):
             )
 
     def __call__(self, code_action: str) -> CodeOutput:
+        """Execute code using AST interpretation with state persistence.
+
+        This is a thin wrapper around `evaluate_python_code()` that:
+        1. Uses the executor's persistent `self.state` (variables persist between calls)
+        2. Passes `self.static_tools` (set via `send_tools()`)
+        3. Captures `state["_print_outputs"]` as logs
+        4. Returns a `CodeOutput` dataclass
+
+        **State Persistence:** Variables assigned in one call are available in
+        subsequent calls. This creates a REPL-like experience:
+        ```
+        executor("x = 5")           # state["x"] = 5
+        executor("print(x * 2)")    # Outputs "10"
+        ```
+
+        Args:
+            code_action: Python code string to execute.
+
+        Returns:
+            `CodeOutput` with the execution result, logs, and final answer flag.
+
+        Example:
+            ```python
+            executor = LocalPythonExecutor(additional_authorized_imports=["math"])
+            executor.send_tools({"final_answer": lambda x: x})
+            executor.send_variables({"input_value": 42})
+
+            # Step 1
+            result1 = executor("x = input_value * 2; print(x)")
+            # result1.output = 84
+            # result1.logs = "84\\n"
+            # result1.is_final_answer = False
+
+            # Step 2 - can access x from step 1
+            result2 = executor("final_answer(x + 10)")
+            # result2.output = 94
+            # result2.is_final_answer = True
+            ```
+
+        See also:
+            `evaluate_python_code()`: The underlying execution engine
+        """
         output, is_final_answer = evaluate_python_code(
             code_action,
             static_tools=self.static_tools,
@@ -1758,10 +2046,39 @@ class LocalPythonExecutor(PythonExecutor):
         return CodeOutput(output=output, logs=logs, is_final_answer=is_final_answer)
 
     def send_variables(self, variables: dict[str, Any]):
+        """Inject variables into the executor's persistent state.
+
+        Variables are added via `self.state.update(variables)`, so they persist
+        across all subsequent `__call__()` invocations.
+
+        Called by `CodeAgent.run()` before the first execution step to make
+        task inputs available to the agent code.
+
+        Args:
+            variables: Dictionary of variable names to values.
+                Values can be any Python object.
+        """
         self.state.update(variables)
 
     def send_tools(self, tools: dict[str, Tool]):
-        # Combine agent tools, base Python tools, and additional Python functions
+        """Set the static tools available to code.
+
+        Merges the provided tools with:
+        1. `BASE_PYTHON_TOOLS` - Safe builtins like `print()`, `len()`, `range()`
+        2. `self.additional_functions` - Extra functions passed to constructor
+
+        Tools in `self.static_tools` are **read-only** - code cannot overwrite
+        them via assignment (unlike `self.custom_tools`).
+
+        Called by `CodeAgent.run()` before execution to make:
+        - `final_answer()` available
+        - Any user-defined tools available
+        - Any managed agents available
+
+        Args:
+            tools: Dictionary of tool names to `Tool` objects or callables.
+                Typically includes at least `{"final_answer": ...}`.
+        """
         self.static_tools = {**tools, **BASE_PYTHON_TOOLS.copy(), **self.additional_functions}
 
 

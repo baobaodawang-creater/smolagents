@@ -187,7 +187,36 @@ def parse_json_blob(json_blob: str) -> tuple[dict[str, str], str]:
 
 
 def extract_code_from_text(text: str, code_block_tags: tuple[str, str]) -> str | None:
-    """Extract code from the LLM's output."""
+    """Extract code blocks from LLM output using regex pattern matching.
+
+    Uses non-greedy matching with DOTALL flag to capture content between
+    opening and closing tags, even across multiple lines.
+
+    **Default tags used by CodeAgent:** `("<code>", "</code>")`
+
+    **Alternative markdown pattern:** `("```(?:python|py)", "\n```")`
+
+    Args:
+        text: The LLM output text to search for code blocks.
+        code_block_tags: A 2-tuple of (opening_pattern, closing_pattern).
+            These are regex patterns, not literal strings.
+            - `code_block_tags[0]`: Opening tag regex (e.g., `"<code>"`, `"```(?:python|py)"`)
+            - `code_block_tags[1]`: Closing tag regex (e.g., `"</code>"`, `"\n```"`)
+
+    Returns:
+        Extracted code joined with newlines if found, `None` if no matches.
+        Multiple code blocks are joined with `"\n\n"`.
+
+    Example:
+        ```python
+        text = "Thought: Let me calculate this.\\n<code>\\nx = 5\\nprint(x)\\n</code>"
+        code = extract_code_from_text(text, ("<code>", "</code>"))
+        # Result: "x = 5\\nprint(x)"
+        ```
+
+    See also:
+        - `parse_code_blobs()`: Wrapper that adds fallback parsing
+    """
     pattern = rf"{code_block_tags[0]}(.*?){code_block_tags[1]}"
     matches = re.findall(pattern, text, re.DOTALL)
     if matches:
@@ -196,18 +225,42 @@ def extract_code_from_text(text: str, code_block_tags: tuple[str, str]) -> str |
 
 
 def parse_code_blobs(text: str, code_block_tags: tuple[str, str]) -> str:
-    """Extract code blocs from the LLM's output.
+    """Extract code blocks from LLM output with multiple fallback strategies.
 
-    If a valid code block is passed, it returns it directly.
+    **Parsing Pipeline (in order of priority):**
+    1. Try matching with `code_block_tags` (default: `<code>...</code>`)
+    2. Fall back to markdown pattern: ` ```python ... ``` `
+    3. Last resort: Attempt to parse entire text as valid Python with `ast.parse()`
+
+    This is the main entry point for code extraction in `CodeAgent`.
 
     Args:
-        text (`str`): LLM's output text to parse.
+        text: LLM output text potentially containing code blocks.
+        code_block_tags: A 2-tuple of (opening_pattern, closing_pattern) for regex matching.
 
     Returns:
-        `str`: Extracted code block.
+        Extracted code string (never `None`).
 
     Raises:
-        ValueError: If no valid code block is found in the text.
+        ValueError: If no valid code block is found and text isn't valid Python.
+            The error message includes hints about using `final_answer()` if relevant.
+
+    Example:
+        ```python
+        # Successful extraction
+        text = "Thought: Let me try this.\\n<code>\\nresult = 2 + 2\\n</code>"
+        code = parse_code_blobs(text, ("<code>", "</code>"))
+        # Result: "result = 2 + 2"
+
+        # Direct Python fallback
+        text = "x = 5\\nprint(x)"  # No tags, but valid Python
+        code = parse_code_blobs(text, ("<code>", "</code>"))
+        # Result: "x = 5\\nprint(x)"
+        ```
+
+    See also:
+        - `extract_code_from_text()`: Lower-level regex extraction function
+        - `fix_final_answer_code()`: Post-processing for variable/function confusion
     """
     matches = extract_code_from_text(text, code_block_tags)
     if not matches:  # Fallback to markdown pattern

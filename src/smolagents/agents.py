@@ -1639,10 +1639,45 @@ class CodeAgent(MultiStepAgent):
     def _step_stream(
         self, memory_step: ActionStep
     ) -> Generator[ChatMessageStreamDelta | ToolCall | ToolOutput | ActionOutput]:
-        """
-        Perform one step in the ReAct framework: the agent thinks, acts, and observes the result.
-        Yields ChatMessageStreamDelta during the run if streaming is enabled.
-        At the end, yields either None if the step is not final, or the final answer.
+        """Execute a single step of the CodeAgent's ReAct loop.
+
+        This method orchestrates the complete pipeline from LLM output to code execution:
+
+        **Pipeline:**
+        1. **LLM Generation**: Call `model.generate()` with conversation history
+        2. **Code Extraction**: Use `parse_code_blobs()` to extract code from `<code>...</code>` tags
+        3. **Code Sanitization**: Apply `fix_final_answer_code()` to handle variable/function confusion
+        4. **ToolCall Wrapping**: Encapsulate code as a virtual `python_interpreter` tool call
+        5. **Code Execution**: Pass code to `python_executor()` which uses AST interpretation
+        6. **Observation Building**: Compose execution logs and return values for next LLM call
+        7. **Result Yielding**: Yield `ActionOutput` indicating if `final_answer()` was called
+
+        **Key differences from ToolCallingAgent:**
+        - All LLM outputs are treated as code, not structured JSON tool calls
+        - Single virtual `python_interpreter` tool unifies all code execution
+        - State persists across executions via `python_executor.state`
+
+        Args:
+            memory_step: The `ActionStep` object to populate with step data.
+                Will be modified in-place to store inputs, outputs, and observations.
+
+        Yields:
+            `ChatMessageStreamDelta`: If streaming, yields tokens as they arrive
+            `ToolCall`: The virtual `python_interpreter` tool call before execution
+            `ActionOutput`: Final result with `is_final_answer` flag
+
+        Example:
+            ```
+            # Typical output sequence:
+            # 1. Stream deltas (if streaming enabled)
+            # 2. ToolCall(name="python_interpreter", arguments=code)
+            # 3. ActionOutput(output=result, is_final_answer=True/False)
+            ```
+
+        See also:
+            - `parse_code_blobs()`: For code extraction logic
+            - `evaluate_python_code()`: For AST-based execution
+            - `LocalPythonExecutor`: For the execution backend
         """
         memory_messages = self.write_memory_to_messages()
 
